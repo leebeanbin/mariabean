@@ -12,7 +12,9 @@ import org.springframework.data.redis.repository.configuration.EnableRedisReposi
     "com.mariabean.reservation.member.infrastructure.persistence",
     "com.mariabean.reservation.reservation.infrastructure.persistence",
     "com.mariabean.reservation.payment.infrastructure.persistence",
-    "com.mariabean.reservation.email.infrastructure.persistence"
+    "com.mariabean.reservation.email.infrastructure.persistence",
+    // UserPlaceMemoRepository (JPA) lives in search.domain; without this the context fails to start
+    "com.mariabean.reservation.search.domain"
 })
 @EnableMongoRepositories(basePackages = {
     "com.mariabean.reservation.facility.infrastructure.persistence"
