@@ -70,8 +70,12 @@ public abstract class IntegrationTestBase {
         registry.add("spring.elasticsearch.uris",
                 () -> "http://" + ELASTICSEARCH.getHttpHostAddress());
 
-        // JPA
+        // JPA — src/test/resources/application.yml (H2, for unit tests) replaces the main
+        // application.yml on the test classpath, so the dialect and jwt section are set here.
         registry.add("spring.jpa.hibernate.ddl-auto", () -> "create-drop");
+        registry.add("spring.jpa.database-platform", () -> "org.hibernate.dialect.PostgreSQLDialect");
+        registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
+        registry.add("jwt.secret", () -> "test-jwt-secret-key-at-least-32-bytes-long-for-hs256");
 
         // Required placeholders for application.yml in test context
         registry.add("jwtSecret", () -> "test-jwt-secret-key-at-least-32-bytes-long");
