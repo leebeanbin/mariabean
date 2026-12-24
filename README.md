@@ -1,6 +1,8 @@
 # MariBean — AI 기반 공간·의료 예약 플랫폼
 
-Spring Boot 3 + Next.js 16 풀스택 예약 플랫폼.
+Spring Boot 3 백엔드 (프론트엔드 Next.js 16은 [`mariabean-client`](https://github.com/leebeanbin/mariabean-client)).
+
+[![Backend CI](https://github.com/leebeanbin/mariabean/actions/workflows/ci.yml/badge.svg)](https://github.com/leebeanbin/mariabean/actions/workflows/ci.yml)
 Ollama 로컬 LLM(qwen2.5:7b · llava:7b · nomic-embed-text)이 Tavily 웹 검색 결과를 종합해
 **인용 출처가 붙은 AI 요약**과 함께 위치 기반 시설·병원을 추천합니다.
 
@@ -114,7 +116,8 @@ com.mariabean.reservation
 - `openNow` 필터: MongoDB `operatingHours` KST 비교
 
 ### 5. 동시성 · 신뢰성
-- Redisson 분산락: `reservation:lock:{resourceItemId}` 중복 예약 방지
+- Redisson 분산락: `reservation:lock:{resourceItemId}` 중복 예약 방지. **락은 커밋이 끝난 뒤에 푼다** —
+  아래 "이중 예약을 찾아 고친 기록" 참고
 - Transactional Outbox: 결제·예약·임베딩 작업을 동일 트랜잭션으로 저장 → Kafka 발행
 - `@RetryableTopic` (3회) AI 임베딩 컨슈머
 
@@ -309,7 +312,8 @@ POST /api/v1/admin/gmail/token
 |------|-------------|------|------------|
 | **예약** | `ReservationServiceTest` | 단위 | 분산 락 획득 후 정상 저장, 중복 예약 거부 |
 | | `ReservationTest` | 단위 | 상태 전이(PENDING→CONFIRMED→CANCELLED), 만료 처리 |
-| | `ReservationConcurrencyTest` | 단위 | 동시 예약 1건만 성공 |
+| | `ReservationConcurrencyIntegrationTest` | 통합 | 같은 시간대 동시 예약 12건 × 300회, 매번 DB에 1건만 남음 |
+| | `ReservationLockCommitOrderIntegrationTest` | 통합 | 커밋을 300 ms 늦춰도 이중 예약 없음 (락 해제 순서 검증, 결과 고정) |
 | | `ReservationIntegrationTest` | 통합 `@Tag("integration")` | 생성→조회→확정→취소 E2E, 404 응답 |
 | **결제** | `PaymentServiceTest` | 단위 | 결제 준비·승인·Outbox 이벤트 저장, 미존재 결제 예외 |
 | | `PaymentTest` | 단위 | 상태 전이(READY→APPROVED→CANCELLED), 중복 승인 예외 |
@@ -334,12 +338,31 @@ POST /api/v1/admin/gmail/token
 
 - **단위 테스트**: Mockito 기반, Docker 없이 실행 (`./gradlew test`)
 - **통합 테스트**: `@Tag("integration")` 태그, Testcontainers로 PostgreSQL·MongoDB·Kafka·Elasticsearch 실 기동
-- **CI**: PR · push to `main` 시 단위 테스트 자동 실행, 리포트 artifact 업로드
+- **CI**: PR · push to `main` 시 단위 테스트와 통합 테스트(Testcontainers)를 각각 실행, 리포트 artifact 업로드
+
+### 이중 예약을 찾아 고친 기록
+
+기존 동시성 테스트는 Redisson 락을 Mock으로 만들고 "첫 번째만 락 획득"이라고 정해 둔 뒤 "1건만 성공"을
+확인했습니다. 정해 둔 답을 다시 확인한 셈이라, 실제 락과 트랜잭션은 검증하지 못했습니다.
+실제 Redis·PostgreSQL(Testcontainers)로 다시 시험하자 세 가지가 드러났습니다.
+
+1. **락을 커밋보다 먼저 풀었다.** `@Transactional` 메서드 안의 `finally`에서 락을 풀고, 커밋은 메서드가
+   끝난 뒤에 일어났습니다. 그 사이 기다리던 요청이 락을 잡고, 아직 커밋되지 않은 예약을 못 본 채 같은
+   시간대를 또 예약했습니다. 12건 동시 요청 900회 중 1회 이중 예약이 나왔고, 커밋을 300 ms 늦추면
+   4건 중 4건이 모두 예약됐습니다. → 락을 트랜잭션 밖에서 잡고(`TransactionTemplate`), 커밋 뒤에 풉니다.
+   같은 조건에서 지금은 1건만 남습니다.
+2. **예약 변경이 다른 사람의 예약을 자기 자신으로 셌다.** 활성 예약이면 충돌 1건을 무조건 '자기 자신'으로
+   보고 허용했는데, 새 시간이 원래 시간과 겹치지 않으면 그 1건은 다른 사람의 예약입니다. → 원래 시간이
+   새 시간과 겹칠 때만 자기 자신을 뺍니다.
+3. **앱이 뜨지 않았다.** 메모 기능의 `UserPlaceMemoRepository`(JPA)가 `@EnableJpaRepositories` 스캔 범위
+   밖에 있어 컨텍스트가 시작되지 않았습니다. 통합 테스트도 같은 이유와 테스트 설정(H2 방언) 때문에
+   한 번도 통과하지 못하고 있었고, CI는 단위 테스트만 돌려 아무도 몰랐습니다. → 스캔 범위에 넣고,
+   통합 테스트를 CI에 추가했습니다.
 
 ---
 
 ## CI
 
 GitHub Actions (`.github/workflows/ci.yml`):
-- PR / push to `main` → `./gradlew test` (단위 테스트)
+- PR / push to `main` → `./gradlew test` (단위 테스트) + `./gradlew integrationTest` (Testcontainers)
 - 테스트 리포트 artifact 업로드
