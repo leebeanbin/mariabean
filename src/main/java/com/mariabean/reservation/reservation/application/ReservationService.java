@@ -19,7 +19,9 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -29,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 @Slf4j
 @Service
@@ -39,73 +42,59 @@ public class ReservationService {
     private final ResourceItemRepository resourceItemRepository;
     private final RedissonClient redissonClient;
     private final com.mariabean.reservation.event.outbox.application.OutboxService outboxService;
+    private final PlatformTransactionManager transactionManager;
 
     private static final String LOCK_PREFIX = "reservation:lock:";
     private static final long LOCK_WAIT_TIME = 3L;
     private static final long LOCK_LEASE_TIME = 5L;
     private static final int DEFAULT_CAPACITY = 1;
 
-    @Transactional
+    /**
+     * 같은 자원에 대한 예약은 분산 락 안에서 한 번에 하나씩 처리한다.
+     * 락은 트랜잭션이 커밋된 뒤에 풀린다(withSlotLock). 커밋 전에 풀면 기다리던 요청이 아직 보이지 않는
+     * 예약을 놓치고 같은 시간대를 또 예약한다.
+     */
     public Reservation createReservation(ReservationCreateRequest request, Long memberId) {
-        String lockKey = LOCK_PREFIX + request.getResourceItemId();
-        RLock lock = redissonClient.getLock(lockKey);
+        return withSlotLock(request.getResourceItemId(), () -> {
+        // Time slot alignment validation
+        validateTimeSlot(request.getStartTime(), request.getEndTime());
+        List<ReservationStatus> activeStatuses = List.of(ReservationStatus.PENDING, ReservationStatus.CONFIRMED);
+        long conflictCount = reservationRepository.countConflictingReservations(
+                request.getResourceItemId(), activeStatuses, request.getStartTime(), request.getEndTime());
 
-        boolean acquired;
-        try {
-            acquired = lock.tryLock(LOCK_WAIT_TIME, LOCK_LEASE_TIME, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new BusinessException(ErrorCode.RESERVATION_LOCK_FAILED);
+        if (conflictCount >= DEFAULT_CAPACITY) {
+            throw new BusinessException(ErrorCode.RESERVATION_CAPACITY_EXCEEDED);
         }
 
-        if (!acquired) {
-            throw new BusinessException(ErrorCode.RESERVATION_LOCK_FAILED);
-        }
+        Reservation reservation = Reservation.builder()
+                .memberId(memberId)
+                .resourceItemId(request.getResourceItemId())
+                .facilityId(request.getFacilityId())
+                .seatLabel(request.getSeatLabel())
+                .startTime(request.getStartTime())
+                .endTime(request.getEndTime())
+                .build();
 
-        try {
-            // Time slot alignment validation
-            validateTimeSlot(request.getStartTime(), request.getEndTime());
-            List<ReservationStatus> activeStatuses = List.of(ReservationStatus.PENDING, ReservationStatus.CONFIRMED);
-            long conflictCount = reservationRepository.countConflictingReservations(
-                    request.getResourceItemId(), activeStatuses, request.getStartTime(), request.getEndTime());
+        Reservation saved = reservationRepository.save(reservation);
+        log.info("Reservation [{}] created for resource [{}] by member [{}]",
+                saved.getId(), saved.getResourceItemId(), saved.getMemberId());
 
-            if (conflictCount >= DEFAULT_CAPACITY) {
-                throw new BusinessException(ErrorCode.RESERVATION_CAPACITY_EXCEEDED);
-            }
+        outboxService.saveEvent(
+                "RESERVATION",
+                saved.getId().toString(),
+                "ReservationCreatedEvent",
+                ReservationEvent.builder()
+                        .reservationId(saved.getId())
+                        .memberId(saved.getMemberId())
+                        .resourceItemId(saved.getResourceItemId())
+                        .facilityId(saved.getFacilityId())
+                        .seatLabel(saved.getSeatLabel())
+                        .eventType(ReservationEvent.EVENT_CREATED)
+                        .occurredAt(LocalDateTime.now())
+                        .build());
 
-            Reservation reservation = Reservation.builder()
-                    .memberId(memberId)
-                    .resourceItemId(request.getResourceItemId())
-                    .facilityId(request.getFacilityId())
-                    .seatLabel(request.getSeatLabel())
-                    .startTime(request.getStartTime())
-                    .endTime(request.getEndTime())
-                    .build();
-
-            Reservation saved = reservationRepository.save(reservation);
-            log.info("Reservation [{}] created for resource [{}] by member [{}]",
-                    saved.getId(), saved.getResourceItemId(), saved.getMemberId());
-
-            outboxService.saveEvent(
-                    "RESERVATION",
-                    saved.getId().toString(),
-                    "ReservationCreatedEvent",
-                    ReservationEvent.builder()
-                            .reservationId(saved.getId())
-                            .memberId(saved.getMemberId())
-                            .resourceItemId(saved.getResourceItemId())
-                            .facilityId(saved.getFacilityId())
-                            .seatLabel(saved.getSeatLabel())
-                            .eventType(ReservationEvent.EVENT_CREATED)
-                            .occurredAt(LocalDateTime.now())
-                            .build());
-
-            return saved;
-        } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
-        }
+        return saved;
+        });
     }
 
     @Transactional
@@ -167,30 +156,15 @@ public class ReservationService {
      * 관리자 전용: 예약 시간 변경 (Reschedule).
      * 분산 락 + 시간 충돌 검증 수행.
      */
-    @Transactional
     public Reservation rescheduleReservation(Long reservationId, ReservationRescheduleRequest request) {
-        Reservation reservation = reservationRepository.findById(reservationId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_NOT_FOUND));
-
         validateTimeSlot(request.getNewStartTime(), request.getNewEndTime());
+        String resourceItemId = reservationRepository.findById(reservationId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_NOT_FOUND))
+                .getResourceItemId();
 
-        String lockKey = LOCK_PREFIX + reservation.getResourceItemId();
-        RLock lock = redissonClient.getLock(lockKey);
-
-        boolean acquired;
-        try {
-            acquired = lock.tryLock(LOCK_WAIT_TIME, LOCK_LEASE_TIME, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new BusinessException(ErrorCode.RESERVATION_LOCK_FAILED);
-        }
-
-        if (!acquired) {
-            throw new BusinessException(ErrorCode.RESERVATION_LOCK_FAILED);
-        }
-
-        try {
-            // Check conflicts excluding current reservation's own time
+        return withSlotLock(resourceItemId, () -> {
+            Reservation reservation = reservationRepository.findById(reservationId)
+                    .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_NOT_FOUND));
             List<ReservationStatus> activeStatuses = List.of(ReservationStatus.PENDING, ReservationStatus.CONFIRMED);
             long conflictCount = reservationRepository.countConflictingReservations(
                     reservation.getResourceItemId(), activeStatuses,
@@ -210,14 +184,32 @@ public class ReservationService {
             log.info("Reservation [{}] rescheduled to {} ~ {} by admin",
                     updated.getId(), updated.getStartTime(), updated.getEndTime());
             return updated;
+        });
+    }
+
+    // ─── Private Helpers ─────────────────────────────────────
+
+    /** 자원 단위 분산 락 → 트랜잭션 → 커밋 → 락 해제 순서를 보장한다. */
+    private <T> T withSlotLock(String resourceItemId, Supplier<T> work) {
+        RLock lock = redissonClient.getLock(LOCK_PREFIX + resourceItemId);
+        boolean acquired;
+        try {
+            acquired = lock.tryLock(LOCK_WAIT_TIME, LOCK_LEASE_TIME, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(ErrorCode.RESERVATION_LOCK_FAILED);
+        }
+        if (!acquired) {
+            throw new BusinessException(ErrorCode.RESERVATION_LOCK_FAILED);
+        }
+        try {
+            return new TransactionTemplate(transactionManager).execute(status -> work.get());
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
         }
     }
-
-    // ─── Private Helpers ─────────────────────────────────────
 
     /**
      * 30분 단위 정렬 검증: 분(minute)은 0 또는 30, 초/나노초는 0이어야 함.

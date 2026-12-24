@@ -19,6 +19,7 @@ import org.redisson.api.RedissonClient;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.LocalDateTime;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +47,9 @@ class ReservationServiceTest {
 
         @Mock
         private OutboxService outboxService;
+
+        @Mock
+        private PlatformTransactionManager transactionManager;
 
         @Test
         @DisplayName("예약 생성 시 분산 락 획득 후 정상 저장된다")
