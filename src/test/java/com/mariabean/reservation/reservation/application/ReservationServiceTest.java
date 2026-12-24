@@ -1,6 +1,7 @@
 package com.mariabean.reservation.reservation.application;
 
 import com.mariabean.reservation.reservation.application.dto.ReservationCreateRequest;
+import com.mariabean.reservation.reservation.application.dto.ReservationRescheduleRequest;
 import com.mariabean.reservation.global.exception.BusinessException;
 import com.mariabean.reservation.global.exception.ErrorCode;
 import com.mariabean.reservation.reservation.domain.Reservation;
@@ -22,6 +23,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.LocalDateTime;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,6 +52,60 @@ class ReservationServiceTest {
 
         @Mock
         private PlatformTransactionManager transactionManager;
+
+        @Test
+        @DisplayName("다른 시간으로 옮길 때, 그 시간에 다른 예약이 있으면 거부한다")
+        void rescheduleReservation_toSlotTakenByAnotherBooking_isRejected() throws InterruptedException {
+                // 10:00–11:00 활성 예약을 14:00–15:00으로 옮기려는데, 14:00–15:00에는 이미 다른 예약이 1건 있다.
+                // 새 시간대와 겹치지 않으므로 충돌 수 1은 '자기 자신'이 아니라 다른 사람의 예약이다.
+                Reservation mine = Reservation.builder()
+                                .id(7L).memberId(100L).resourceItemId("res-1").facilityId("fac-1")
+                                .startTime(LocalDateTime.of(2026, 3, 7, 10, 0))
+                                .endTime(LocalDateTime.of(2026, 3, 7, 11, 0))
+                                .status(ReservationStatus.CONFIRMED)
+                                .build();
+                ReservationRescheduleRequest request = ReservationRescheduleRequest.builder()
+                                .newStartTime(LocalDateTime.of(2026, 3, 7, 14, 0))
+                                .newEndTime(LocalDateTime.of(2026, 3, 7, 15, 0))
+                                .build();
+                given(reservationRepository.findById(7L)).willReturn(Optional.of(mine));
+                given(redissonClient.getLock(anyString())).willReturn(rLock);
+                given(rLock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).willReturn(true);
+                given(rLock.isHeldByCurrentThread()).willReturn(true);
+                given(reservationRepository.countConflictingReservations(anyString(), anyList(), any(), any()))
+                                .willReturn(1L);
+
+                assertThatThrownBy(() -> reservationService.rescheduleReservation(7L, request))
+                                .isInstanceOf(BusinessException.class)
+                                .extracting("errorCode").isEqualTo(ErrorCode.RESERVATION_CAPACITY_EXCEEDED);
+                verify(rLock).unlock();
+        }
+
+        @Test
+        @DisplayName("겹치는 시간으로 조금 옮길 때는 자기 자신만 겹치면 허용한다")
+        void rescheduleReservation_overlappingOwnSlot_isAllowed() throws InterruptedException {
+                Reservation mine = Reservation.builder()
+                                .id(8L).memberId(100L).resourceItemId("res-1").facilityId("fac-1")
+                                .startTime(LocalDateTime.of(2026, 3, 7, 10, 0))
+                                .endTime(LocalDateTime.of(2026, 3, 7, 11, 0))
+                                .status(ReservationStatus.CONFIRMED)
+                                .build();
+                ReservationRescheduleRequest request = ReservationRescheduleRequest.builder()
+                                .newStartTime(LocalDateTime.of(2026, 3, 7, 10, 30))
+                                .newEndTime(LocalDateTime.of(2026, 3, 7, 11, 30))
+                                .build();
+                given(reservationRepository.findById(8L)).willReturn(Optional.of(mine));
+                given(redissonClient.getLock(anyString())).willReturn(rLock);
+                given(rLock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).willReturn(true);
+                given(rLock.isHeldByCurrentThread()).willReturn(true);
+                given(reservationRepository.countConflictingReservations(anyString(), anyList(), any(), any()))
+                                .willReturn(1L);
+                given(reservationRepository.update(any(Reservation.class))).willAnswer(inv -> inv.getArgument(0));
+
+                Reservation result = reservationService.rescheduleReservation(8L, request);
+
+                assertThat(result.getStartTime()).isEqualTo(LocalDateTime.of(2026, 3, 7, 10, 30));
+        }
 
         @Test
         @DisplayName("예약 생성 시 분산 락 획득 후 정상 저장된다")

@@ -170,12 +170,12 @@ public class ReservationService {
                     reservation.getResourceItemId(), activeStatuses,
                     request.getNewStartTime(), request.getNewEndTime());
 
-            // If only conflict is the reservation itself, it's OK (count will be 1)
-            // If the reservation's current time overlaps with the new time, it counts
-            // itself
-            // So we allow conflictCount <= 1 (itself)
-            long maxAllowed = reservation.isActive() ? 1 : 0;
-            if (conflictCount > maxAllowed) {
+            // The count includes this reservation only when it is active AND its current time
+            // overlaps the new range. Allowing 1 whenever it is active let another booking through.
+            boolean countsItself = reservation.isActive()
+                    && reservation.getStartTime().isBefore(request.getNewEndTime())
+                    && reservation.getEndTime().isAfter(request.getNewStartTime());
+            if (conflictCount > (countsItself ? 1 : 0)) {
                 throw new BusinessException(ErrorCode.RESERVATION_CAPACITY_EXCEEDED);
             }
 
